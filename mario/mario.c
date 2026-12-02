@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include <errno.h>
+#include <time.h>
 #if defined(__APPLE__) || defined(__linux__)
 #include <unistd.h>
 #endif
@@ -2485,6 +2486,33 @@ void bc_remove_instr(bytecode_t* bc, PC from, uint32_t num) {
 	 * INSTR_OPT_JMPTGT flags left behind only disable a peephole, never mislead
 	 * it, so a plain reset is enough. */
 	bc->jmptgt_marked = 0;
+	/* The pc-keyed side tables must move with the code. The paren-group path
+	 * reserves a placeholder, compiles the inner expression (recording fspans
+	 * and srcmap entries at the pre-shift pcs), then removes the placeholder -
+	 * without this fixup every function defined inside `( ... )` ended up with
+	 * func->pc one below its fspan entry_pc, so Function.prototype.toString
+	 * fell back to the "[bytecode]" placeholder. The amap SDK builds its worker
+	 * bundle by stringifying two such functions (''+shared / ''+worker), which
+	 * shipped a code-less blob and left every map tile stuck loading. */
+	uint32_t i;
+	for(i = 0; i < bc->fspans_size; i++) {
+		if(bc->fspans[i].entry_pc >= from + num)
+			bc->fspans[i].entry_pc -= num;
+		else if(bc->fspans[i].entry_pc >= from)
+			bc->fspans[i].entry_pc = from;
+	}
+	for(i = 0; i < bc->srcmap_size; i++) {
+		if(bc->srcmap[i].pc >= from + num)
+			bc->srcmap[i].pc -= num;
+		else if(bc->srcmap[i].pc >= from)
+			bc->srcmap[i].pc = from;
+	}
+	for(i = 0; i < bc->srcs.size && i < bc->src_pcs_cap; i++) {
+		if(bc->src_pcs[i] >= from + num)
+			bc->src_pcs[i] -= num;
+		else if(bc->src_pcs[i] >= from)
+			bc->src_pcs[i] = from;
+	}
 }
 
 void bc_set_instr(bytecode_t* bc, PC anchor, opr_code_t op, PC target) {
@@ -7468,6 +7496,7 @@ static void vm_throw_truncate(vm_t* vm) {
 	int32_t base = (sc != NULL) ? sc->stack_top : 0;
 	if(base < 0)
 		base = 0;
+	if(getenv("MARIO_RETDBG")) fprintf(stderr, "[truncdbg] throw_truncate stack_top=%d base=%d sc=%p is_func=%d\n", (int)vm->stack_top, (int)base, (void*)sc, sc?sc->is_func:-1); /* TEMP */
 	if(vm->stack_top <= base + 1)
 		return; // only the thrown value (or nothing) sits above the frame baseline
 	void* err = vm->stack[vm->stack_top - 1]; // the thrown value, held aside (its ref is untouched)
@@ -7708,7 +7737,12 @@ static void vm_propagate(vm_t* vm, var_t* err) {
 				int hop = 0;
 				while(sc != NULL && hop++ < 30) {
 					if(sc->is_func && sc->func != NULL) {
-						fprintf(stderr, "[THROWDBG]   func[%d] bodypc=%u\n", hop, (unsigned)sc->func->pc);
+						const char* furl = NULL; int fln = 0, fcl = 0;
+						PC fpc = (hop == 1) ? vm->pc : sc->func->pc;
+						bool floc = bc_srcmap_locate_v8(&vm->bc, fpc, &furl, &fln, &fcl);
+						fprintf(stderr, "[THROWDBG]   func[%d] bodypc=%u name=%s at %s:%d:%d\n", hop, (unsigned)sc->func->pc,
+							(sc->func->nfe_name != NULL) ? sc->func->nfe_name : "-",
+							floc ? furl : "?", fln, fcl);
 						if(sc->var != NULL) {
 							const char* ln[5] = {"t","r","e","n","o"};
 							for(int li=0; li<5; li++) {
@@ -7771,12 +7805,44 @@ void vm_report_uncaught(vm_t* vm) {
 
 static var_t* vm_make_type_error(vm_t* vm, const char* type_name, const char* message);
 
+/* MARIO_THROWALL: trace EVERY throw (incl. ones a site catch swallows) with
+ * pc + message, so a swallowed worker/boot failure can be mapped to source. */
+static void mario_throwall_note(vm_t* vm, const char* type, const char* msg) {
+	if(getenv("MARIO_THROWALL") != NULL) {
+		scope_t* hs = vm_find_inrange_handler(vm);
+		fprintf(stderr, "[throwall] throw pc=%u type=%s caught=%d msg=%s\n",
+			(unsigned)vm->pc, type,
+			(hs != NULL && hs->is_try) ? 1 : 0, msg ? msg : "");
+		if(vm->bc.srcmap_on) {
+			const char* surl = NULL;
+			int sl = 0, sc = 0;
+			if(bc_srcmap_locate_v8(&vm->bc, vm->pc, &surl, &sl, &sc))
+				fprintf(stderr, "[throwall]   url=%s:%d:%d\n", surl ? surl : "?", sl, sc);
+			mstr_t* one = mstr_new("");
+			if(bc_srcmap_locate(&vm->bc, vm->pc, one))
+				fprintf(stderr, "[throwall]   at %s\n", one->cstr);
+			scope_t* wsc = vm_get_scope(vm);
+			int whop = 0;
+			while(wsc != NULL && whop < 6) {
+				if(wsc->is_func && wsc->func != NULL) {
+					whop++;
+					if(bc_srcmap_locate(&vm->bc, wsc->func->pc, one))
+						fprintf(stderr, "[throwall]   in %s\n", one->cstr);
+				}
+				wsc = wsc->prev;
+			}
+			mstr_free(one);
+		}
+	}
+}
+
 void vm_throw(vm_t* vm, const char *format, ...) {
 	char message[BUF_SIZE+1] = {0};
 	va_list ap;
 	va_start(ap, format);
 	vsnprintf(message, BUF_SIZE, format, ap);
 	va_end(ap);
+	mario_throwall_note(vm, "Error", message);
 
 	/* Build the instance exactly like vm_throw_type() does: [[Prototype]] must be
 	 * Error.prototype (NOT the Error class var - that put the class's static
@@ -7819,6 +7885,7 @@ void vm_throw_native(vm_t* vm, const char *format, ...) {
 	va_start(ap, format);
 	vsnprintf(message, BUF_SIZE, format, ap);
 	va_end(ap);
+	mario_throwall_note(vm, "Error", message);
 
 	/* Build the instance exactly like vm_throw_type() does: [[Prototype]] must be
 	 * Error.prototype (NOT the Error class var - that put the class's static
@@ -7910,6 +7977,7 @@ void vm_throw_type(vm_t* vm, const char* type_name, const char* format, ...) {
 	va_start(ap, format);
 	vsnprintf(message, BUF_SIZE, format, ap);
 	va_end(ap);
+	mario_throwall_note(vm, type_name, message);
 
 	var_t* err = vm_make_type_error(vm, type_name, message);
 	vm_push(vm, err);
@@ -8470,6 +8538,23 @@ static bool mario_jit_b4(void) {
 }
 #endif /* MARIO_JIT_SUPPORTED */
 
+/* TEMP MARIO_RETDBG: trace return-value delivery for the amap tile-decode
+ * methods (A6t/S6t/T6t) whose returned array arrives as undefined at the
+ * call boundary. Match by the function object's name member. */
+static bool retdbg_match(var_t* func_var) {
+	static int on = -1;
+	if(on < 0) on = (getenv("MARIO_RETDBG") != NULL);
+	if(!on || func_var == NULL)
+		return false;
+	var_t* nv = var_find_own_member_var(func_var, "name");
+	if(nv == NULL || nv->type != V_STRING)
+		nv = var_find_own_member_var(func_var, "@@fname");
+	if(nv == NULL || nv->type != V_STRING)
+		return false;
+	const char* nm = var_get_str(nv);
+	return nm != NULL && (strcmp(nm, "A6t") == 0 || strcmp(nm, "S6t") == 0 || strcmp(nm, "T6t") == 0);
+}
+
 /* is_ctor: the callee is being invoked as the constructor of a `new`
  * (new_obj_with_ctor). ES 9.2.2 [[Construct]]: when the body completes with an
  * undefined result, the call returns `this` - including a `this` rebound by
@@ -8518,6 +8603,7 @@ static bool func_call(vm_t* vm, var_t* obj, var_t* func_var, int arg_num, bool i
 		vm_push(vm, var_new(vm));
 		return false;
 	}
+	bool dbg_ret = retdbg_match(func_var); /* TEMP MARIO_RETDBG */
 	/* Lazy `arguments` materialization: build the array only when the callee
 	 * can actually observe it.
 	 *  - native: no bytecode header exists, so keep the established heuristic
@@ -8662,6 +8748,7 @@ static bool func_call(vm_t* vm, var_t* obj, var_t* func_var, int arg_num, bool i
 		/* env died during argument setup (see the guard above): this frame is
 		 * unrecoverable. Drop the setup gc-defer and deliver undefined rather than
 		 * pushing/running a native or body on a freed env. */
+		if(dbg_ret) fprintf(stderr, "[retdbg] func_call env-empty bail -> undefined\n"); /* TEMP */
 		vm->gc.gc_defer--;
 		vm_push(vm, var_new(vm));
 		return true;
@@ -8810,6 +8897,16 @@ static bool func_call(vm_t* vm, var_t* obj, var_t* func_var, int arg_num, bool i
 
 		//script function
 		int32_t frame_base = vm->stack_top; //value-stack baseline for this frame (env on top; == sc->stack_top)
+		/* TEMP MARIO_RETDBG: capture callee identity before the body runs (func
+		 * may dangle after a normal return). */
+		char dbg_fname[64] = {0};
+		uint32_t dbg_jcalls = 0; bool dbg_hadjit = false; PC dbg_fpc = 0;
+		if(getenv("MARIO_RETDBG")) {
+			var_t* nv = var_find_own_member_var(func_var, "name");
+			if(nv == NULL || nv->type != V_STRING) nv = var_find_own_member_var(func_var, "@@fname");
+			if(nv != NULL && nv->type == V_STRING) { const char* nm = var_get_str(nv); if(nm != NULL) snprintf(dbg_fname, sizeof dbg_fname, "%s", nm); }
+			dbg_jcalls = func->jit_calls; dbg_hadjit = (func->jit_code != NULL); dbg_fpc = func->pc;
+		}
 		/* Re-install the defining module's URL for the body's duration so
 		 * import.meta.url and relative dynamic import() inside callbacks resolve
 		 * against the module that DEFINED this function, not the ambient script
@@ -8923,6 +9020,30 @@ static bool func_call(vm_t* vm, var_t* obj, var_t* func_var, int arg_num, bool i
 			 * (yields undefined) instead of dereferencing NULL. */
 			if(ret != NULL)
 				ret->refs--;
+		}
+		/* TEMP MARIO_RETDBG */
+		if(dbg_ret)
+			fprintf(stderr, "[retdbg] func_call ret=%p type=%d refs=%u returned=%d stack_top=%d frame_base=%d err=%d\n",
+				(void*)ret, ret ? (int)ret->type : -1, ret ? (unsigned)ret->refs : 0u,
+				(int)returned, (int)vm->stack_top, (int)frame_base, vm->propagating_err != NULL);
+		/* TEMP MARIO_RETDBG: any callee whose body left the stack BELOW its frame
+		 * baseline (env consumed) - the return-value wipe. */
+		if(getenv("MARIO_RETDBG") && returned && vm->stack_top < frame_base) {
+			fprintf(stderr, "[wipedbg] name=%s hadjit=%d jcalls=%u stack_top=%d frame_base=%d fpc=%u\n",
+				dbg_fname, (int)dbg_hadjit, (unsigned)dbg_jcalls, (int)vm->stack_top, (int)frame_base, (unsigned)dbg_fpc);
+			static int wipe_dump_n = 0;
+			if(wipe_dump_n < 2) {
+				wipe_dump_n++;
+				fprintf(stderr, "[wipebody]");
+				for(PC q = dbg_fpc; q < dbg_fpc + 300 && q < vm->bc.cindex; q++) {
+					PC iw = vm->bc.code_buf[q]; unsigned iop = OP(iw);
+					bool hs = (iop==0x01||iop==0x02||iop==0x03||iop==0x06||iop==0x09||iop==0x0e||iop==0x0f||
+						iop==0x12||iop==0x13||iop==0x17||iop==0x47||iop==0x64||iop==0x94||iop==0x9b||iop==0xa1||iop==0xa3);
+					fprintf(stderr, "\n  %u:%02x%s%s", (unsigned)(q - dbg_fpc), iop,
+						hs ? " " : "", hs ? bc_getstr(&vm->bc, iw & 0xFFFFF) : "");
+				}
+				fprintf(stderr, "\n");
+			}
 		}
 		/* Contain any operands the body leaked BELOW the return value: truncate the
 		 * value stack back to the frame baseline (env left on top), exactly like
@@ -11123,6 +11244,34 @@ static bool do_new(vm_t* vm, const char* full) {
 }
 
 var_t* call_m_func(vm_t* vm, var_t* obj, var_t* func, var_t* args) {
+	/* DIAG (temp): MARIO_SPINWD=<ms> wall-clock watchdog. A job that keeps
+	 * calling JS functions past the budget dumps the live JS stack (the
+	 * spinning cycle's member names) and re-arms, up to 6 dumps. */
+	{
+		static int wd_ms = -1, wd_left = 0;
+		static uint64_t wd_deadline = 0;
+		if(wd_ms < 0) {
+			const char* we = getenv("MARIO_SPINWD");
+			wd_ms = (we != NULL) ? atoi(we) : 0;
+			wd_left = 6;
+		}
+		if(wd_ms > 0 && wd_left > 0) {
+			struct timespec wts;
+			clock_gettime(CLOCK_MONOTONIC, &wts);
+			uint64_t wnow = (uint64_t)wts.tv_sec * 1000u + (uint64_t)(wts.tv_nsec / 1000000);
+			if(wd_deadline == 0)
+				wd_deadline = wnow + (uint64_t)wd_ms;
+			else if(wnow >= wd_deadline) {
+				wd_left--;
+				wd_deadline = wnow + (uint64_t)wd_ms;
+				char* wstk = mario_format_stack(vm, "[SPINWD] job over budget");
+				if(wstk != NULL) {
+					fprintf(stderr, "%s\n", wstk);
+					free(wstk);
+				}
+			}
+		}
+	}
 	//push args to stack.
 	int arg_num = 0;
 	/* `args` (and any hole-filler we create) is held only by this C frame while
@@ -11345,6 +11494,7 @@ var_t* vm_new_namespace(vm_t* vm, const char* name) {
 }
 
 void vm_terminate(vm_t* vm) {
+	if(getenv("MARIO_RETDBG")) fprintf(stderr, "[truncdbg] vm_terminate stack_top=%d scope_top=%d pc=%u\n", (int)vm->stack_top, (int)vm->scope_stack_top, (unsigned)vm->pc); /* TEMP */
 	while(true) { //clear stack
 		if(!vm_pop(vm))
 			break;
@@ -12807,6 +12957,11 @@ static void vm_finish_return(vm_t* vm, var_t* ret) {
 		scope_t* sc = vm_get_scope(vm);
 		if(sc == NULL) break;
 		if(sc->is_func) {
+			/* TEMP MARIO_RETDBG */
+			if(retdbg_match(sc->func_var))
+				fprintf(stderr, "[retdbg] finish_return ret=%p type=%d refs=%u stack_top=%d\n",
+					(void*)ret, ret ? (int)ret->type : -1, ret ? (unsigned)ret->refs : 0u,
+					(int)vm->stack_top);
 			if(ret != NULL) {
 				func_set_closure(ret, sc->var, sc->func);
 				/* Returning an object: bind its freshly-defined methods to this scope. */
@@ -13728,7 +13883,15 @@ static inline void handle_call(vm_t* vm, PC ins, opr_code_t instr, uint32_t offs
 	if(name == NULL) /* OOM: read-only empty name; parse skips the copy */
 		name = &s_empty_name;
 	int arg_num = parse_func_name(s, (name == &s_empty_name) ? NULL : name);
-	var_t* sc_var = vm_get_scope_var(vm);
+	/* The lexical base for a bare-name call must skip object/array-literal
+	 * construction scopes (same rule as vm_load_node): the literal's own
+	 * members are properties-under-construction, and a stored non-callable
+	 * value whose key equals the callee name (`{r: r("r"), g: r("g")}`)
+	 * otherwise shadows the real lexical binding - find_func sees the own
+	 * member, skips its scope fallback, and the call dies with "can not
+	 * find function 'r'" (amap's TinyColor.onBackground killed the map). */
+	scope_t* call_sc = vm_get_scope(vm);
+	var_t* sc_var = (call_sc == NULL || !call_sc->is_objlit) ? vm_get_scope_var(vm) : NULL;
 
 	if(instr == INSTR_CALLO) {
 		obj = vm_stack_pick(vm, arg_num+1);
@@ -15619,6 +15782,12 @@ static void async_unroot(vm_t* vm, var_t* anchor) {
 static void async_detach(vm_t* vm, async_frame_t* f, int32_t scope_base, int32_t stack_base) {
 	int32_t i, n;
 	f->pc = vm->pc;
+	/* TEMP MARIO_RETDBG: park must keep every slot above the frame baseline
+	 * (incl. the lvalue node parked before __await). */
+	if(getenv("MARIO_RETDBG"))
+		fprintf(stderr, "[asyncdbg] DETACH f=%p pc=%u stack_base=%d top=%d n=%d scope_base=%d sc_top=%d\n",
+			(void*)f, (unsigned)vm->pc, (int)stack_base, (int)vm->stack_top,
+			(int)(vm->stack_top - stack_base), (int)scope_base, (int)vm->scope_stack_top);
 
 	n = vm->scope_stack_top - scope_base;
 	f->saved_scope_num = 0;
@@ -15719,9 +15888,31 @@ static void async_resume(vm_t* vm, async_frame_t* f, var_t* sent, bool throwing)
 
 	if(f == NULL || f->settled || vm == NULL)
 		return;
+	/* DIAG (temp, MARIO_AWAITDBG): what value actually resumes the parked body
+	 * (pair with native_await's enter/SUSPEND lines and the THEN probe). */
+	if(getenv("MARIO_AWAITDBG") != NULL) {
+		fprintf(stderr, "[awaitdbg] RESUME f=%p sent=%p type=%d throwing=%d tag=%s\n",
+			(void*)f, (void*)sent, (sent != NULL) ? (int)sent->type : -1,
+			throwing ? 1 : 0, vm->dbg_tag != NULL ? vm->dbg_tag : "-");
+		if(throwing && sent != NULL && sent->type == V_OBJECT) {
+			var_t* nm = var_find_member_var(sent, "name");
+			var_t* ms = var_find_member_var(sent, "message");
+			var_t* st = var_find_member_var(sent, "stack");
+			fprintf(stderr, "[awaitdbg]   rej name=%s message=%s stack=%.200s\n",
+				(nm != NULL && nm->type == V_STRING) ? var_get_str(nm) : "-",
+				(ms != NULL && ms->type == V_STRING) ? var_get_str(ms) : "-",
+				(st != NULL && st->type == V_STRING) ? var_get_str(st) : "-");
+		}
+	}
 	scope_base = vm->scope_stack_top; //where the body's func scope will land
 	stack_base = vm->stack_top;
 	caller_pc = vm->pc;
+	/* TEMP MARIO_RETDBG: resume must re-attach the parked slots (lvalue node)
+	 * before pushing the settled value. */
+	if(getenv("MARIO_RETDBG"))
+		fprintf(stderr, "[asyncdbg] RESUME f=%p pc=%u stack_base=%d top=%d parked_n=%d throwing=%d\n",
+			(void*)f, (unsigned)f->pc, (int)stack_base, (int)vm->stack_top,
+			(int)f->saved_stack_num, throwing ? 1 : 0);
 
 	vm->gc.gc_defer++;
 	async_attach(vm, f);
@@ -16167,7 +16358,10 @@ static inline void handle_call_spread(vm_t* vm, PC ins, opr_code_t instr, uint32
 		obj = vm_stack_pick(vm, 1);
 	}
 	else {
-		var_t* sc_var = vm_get_scope_var(vm);
+		/* Same objlit-skip rule as handle_call: a property-under-construction
+		 * must not shadow the lexical callee of a bare spread call. */
+		scope_t* call_sc = vm_get_scope(vm);
+		var_t* sc_var = (call_sc == NULL || !call_sc->is_objlit) ? vm_get_scope_var(vm) : NULL;
 		obj = vm_this_in_scopes(vm);
 		func = find_func(vm, sc_var, name->cstr, true);
 		if(func == NULL && obj != NULL)
@@ -19069,9 +19263,33 @@ bool vm_run(vm_t* vm) {
 			}
 		}
 	}
+	bool uw_seen = false; /* TEMP MARIO_RETDBG */
+	int32_t dbg_prev_top = vm->stack_top; PC dbg_prev_pc = vm->pc; /* TEMP */
 	if(!jit_handled)
 #endif
 	do {
+		/* TEMP MARIO_RETDBG: catch a single instruction that bulk-pops the stack. */
+		if(getenv("MARIO_RETDBG")) {
+			if(dbg_prev_top - vm->stack_top > 4)
+				fprintf(stderr, "[bigpop] prev_pc=%u prev_op=%02x drop=%d top=%d->%d run_base=%d scope_top=%d\n",
+					(unsigned)dbg_prev_pc, (unsigned)OP(code[dbg_prev_pc]),
+					(int)(dbg_prev_top - vm->stack_top), (int)dbg_prev_top, (int)vm->stack_top,
+					(int)vm->run_stack_base, (int)vm->scope_stack_top);
+			if(vm->stack_top < vm->run_stack_base && dbg_prev_top >= vm->run_stack_base)
+				fprintf(stderr, "[crossdbg] prev_pc=%u prev_op=%02x top=%d->%d run_base=%d scope_top=%d\n",
+					(unsigned)dbg_prev_pc, (unsigned)OP(code[dbg_prev_pc]),
+					(int)dbg_prev_top, (int)vm->stack_top, (int)vm->run_stack_base, (int)vm->scope_stack_top);
+			dbg_prev_top = vm->stack_top; dbg_prev_pc = vm->pc;
+		}
+		/* TEMP MARIO_RETDBG: catch the instruction that drops the value stack
+		 * below this frame's entry baseline (the A6t return-value wipe). */
+		if(!uw_seen && getenv("MARIO_RETDBG") && vm->stack_top < vm->run_stack_base) {
+			uw_seen = true;
+			fprintf(stderr, "[uwdbg] UNDERFLOW pc=%u op=%02x stack_top=%d run_base=%d scope_top=%d prev_op=%02x\n",
+				(unsigned)vm->pc, (unsigned)OP(code[vm->pc]), (int)vm->stack_top,
+				(int)vm->run_stack_base, (int)vm->scope_stack_top,
+				(vm->pc > 0) ? (unsigned)OP(code[vm->pc-1]) : 0u);
+		}
 		if(vm->abort_run) {
 			scope_t* try_sc = vm_find_inrange_handler(vm);
 			if(getenv("MARIO_DIAGX"))
@@ -19080,6 +19298,7 @@ bool vm_run(vm_t* vm) {
 				/* Catch in THIS frame: discard operands the interrupted expression
 				 * leaked, re-seat the propagated error for handle_catch, enter the
 				 * catch body and keep running this loop. */
+				if(getenv("MARIO_RETDBG")) fprintf(stderr, "[truncdbg] abort-catch stack_top=%d run_stack_base=%d pc=%u\n", (int)vm->stack_top, (int)vm->run_stack_base, (unsigned)vm->pc); /* TEMP */
 				while(vm->stack_top > vm->run_stack_base)
 					vm_pop(vm);
 				var_t* err = vm->propagating_err;
@@ -19143,7 +19362,8 @@ bool vm_run(vm_t* vm) {
 		/* Opportunistic gc safe point: between instructions the value stack and
 		 * scope stack hold every live var, so a collection here cannot sweep a
 		 * var a C frame still references bare (native_Array_sort et al.). */
-		if(vm->gc.gc_pending && vm->gc.gc_defer == 0 && !vm->gc.is_doing_gc) {
+		if(vm->gc.gc_pending && vm->gc.gc_defer == 0 && !vm->gc.is_doing_gc &&
+		   getenv("MARIO_NOGC") == NULL) {
 			vm->gc.gc_pending = false;
 			gc(vm, false);
 		}
@@ -19300,6 +19520,13 @@ bool vm_run(vm_t* vm) {
 		 * the return and sets the flag. */
 		if((instr == INSTR_RETURN || instr == INSTR_RETURNV || instr == INSTR_FINALLY_END)
 		   && vm->fin_ret_done) {
+			/* TEMP MARIO_RETDBG: the frame exits here, bypassing the loop-top
+			 * checks - log the exit stack so a wipe on the last instruction is visible. */
+			if(getenv("MARIO_RETDBG") && vm->stack_top < save_stack_base)
+				fprintf(stderr, "[retdbg] ret-exit UNDER top=%d base=%d pc=%u op=%02x scope_top=%d fname=%s\n",
+					(int)vm->stack_top, (int)save_stack_base, (unsigned)(vm->pc-1), (unsigned)instr,
+					(int)vm->scope_stack_top,
+					(vm_get_scope(vm) && vm_get_scope(vm)->func_var) ? "?" : "-");
 			vm->fin_ret_done = false;
 			rv = true;
 			break;

@@ -6020,6 +6020,27 @@ static bool destructure_pattern(lex_t* l, bytecode_t* bc, opr_code_t decl_op, co
         }
         bc_gen(bc, INSTR_THROW);
         bc_set_instr(bc, pj_destr_null, INSTR_NJMP, ILLEGAL_PC);   /* -> current end */
+    } else {
+        /* Declaration pass (for-of pre-loop leaf declaration): the element
+         * holder is still undefined BY DESIGN, and this pass only needs the
+         * leaf declarations - the reads below must not throw. INSTR_GET on
+         * undefined throws ("Cannot read properties of undefined"), which
+         * killed every `for (let {name, value} of ..)` object pattern before
+         * the first iteration (apple /mac chapterNav analytics fold). Seed
+         * the holder with an empty array when it is undefined: GET / ARRAY_AT
+         * on [] yield undefined without throwing, nested patterns recurse
+         * into the same seeding, and the per-iteration pass (guard_src=true)
+         * rebinds from the real element unchanged. */
+        bc_gen_str(bc, INSTR_LOAD, src);
+        bc_gen(bc, INSTR_UNDEF);
+        bc_gen(bc, INSTR_TEQ);
+        PC pj_seed = bc_reserve(bc);          /* NJMP: src !== undefined -> skip seed */
+        bc_gen_str(bc, INSTR_LOAD, src);
+        bc_gen(bc, INSTR_ARRAY);
+        bc_gen(bc, INSTR_ARRAY_END);
+        bc_gen(bc, INSTR_ASIGN);
+        bc_gen(bc, INSTR_POP);
+        bc_set_instr(bc, pj_seed, INSTR_NJMP, bc->cindex);
     }
     int idx = 0;
     char keys[DESTR_MAX][64];

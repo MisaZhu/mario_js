@@ -55,25 +55,31 @@ static var_t* math_num(vm_t* vm, double r) {
 	return var_new_float64(vm, r);
 }
 
-/* Shared min/max: exact in int64 when both operands are integers, else a
- * canonical double (NaN propagates, matching JS). */
-static var_t* math_minmax(vm_t* vm, var_t* a, var_t* b, bool want_min) {
-	if(a == NULL || b == NULL)
-		return NULL;
-	bool ai = (a->type == V_INT || a->type == V_INT64);
-	bool bi = (b->type == V_INT || b->type == V_INT64);
-	if(ai && bi) {
-		int64_t ia = var_get_int64(a), ib = var_get_int64(b);
-		int64_t r = want_min ? (ia < ib ? ia : ib) : (ia > ib ? ia : ib);
-		if(r >= -2147483648LL && r <= 2147483647LL)
-			return var_new_int(vm, (int)r);
-		return var_new_int64(vm, r);
+/* Shared variadic min/max. Math.min/Math.max take any number of arguments
+ * (Math.min.apply(null, arr) spreads arr): with zero args the spec returns the
+ * comparison identity +Infinity (min) / -Infinity (max), and any NaN operand
+ * poisons the whole result to NaN. The old fixed two-operand form returned NaN
+ * for an empty spread, which poisoned AMap's bounds util (Math.min.apply over an
+ * empty coordinate array) into a LngLat(NaN,NaN) center and aborted the map. */
+static var_t* math_minmax(vm_t* vm, var_t* env, bool want_min) {
+	var_t* args = get_func_args(env);
+	uint32_t n = (args != NULL) ? var_array_size(args) : 0;
+	double best = want_min ? INFINITY : -INFINITY;
+	bool nan = false;
+	for(uint32_t i = 0; i < n; ++i) {
+		double d = math_tonum(vm, var_array_get_var(args, i));
+		if(d != d) { nan = true; continue; }
+		if(want_min ? (d < best) : (d > best))
+			best = d;
+		else if(d == 0 && best == 0) {
+			/* Math.min(-0,+0) = -0 ; Math.max(-0,+0) = +0 */
+			if(want_min ? (signbit(d) && !signbit(best))
+			            : (!signbit(d) && signbit(best)))
+				best = d;
+		}
 	}
-	double da = math_tonum(vm, a), db = math_tonum(vm, b);
-	if(da != da) return var_new_float64(vm, da);
-	if(db != db) return var_new_float64(vm, db);
-	double r = want_min ? (da < db ? da : db) : (da > db ? da : db);
-	return var_new_float64(vm, r);
+	if(nan) return var_new_float64(vm, NAN);
+	return math_num(vm, best);
 }
 
 //Math.abs(x) - returns absolute of given value
@@ -107,32 +113,16 @@ var_t* native_math_round(vm_t* vm, var_t* env, void *data) {
 	return math_num(vm, floor(math_tonum(vm, v) + 0.5));
 }
 
-//Math.min(a,b) - returns minimum of two given values 
+//Math.min(...) - variadic minimum (no args -> +Infinity)
 var_t* native_math_min(vm_t* vm, var_t* env, void *data) {
 	(void)data;
-	node_t* n = var_find_own_member(env, "a");
-	if(n == NULL) return NULL;
-	var_t* varA = n->var;
-
-	n = var_find_own_member(env, "b");
-	if(n == NULL) return NULL;
-	var_t* varB = n->var;
-
-	return math_minmax(vm, varA, varB, true);
+	return math_minmax(vm, env, true);
 }
 
-//Math.max(a,b) - returns maximum of two given values  
+//Math.max(...) - variadic maximum (no args -> -Infinity)
 var_t* native_math_max(vm_t* vm, var_t* env, void *data) {
 	(void)data;
-	node_t* n = var_find_own_member(env, "a");
-	if(n == NULL) return NULL;
-	var_t* varA = n->var;
-
-	n = var_find_own_member(env, "b");
-	if(n == NULL) return NULL;
-	var_t* varB = n->var;
-
-	return math_minmax(vm, varA, varB, false);
+	return math_minmax(vm, env, false);
 }
 
 //Math.range(x,a,b) - returns value limited between two given values  

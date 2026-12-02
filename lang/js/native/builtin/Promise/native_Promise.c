@@ -267,6 +267,7 @@ static bool is_thenable(vm_t* vm, var_t* x) {
 
 static var_t* native_promise_resolve_cb(vm_t* vm, var_t* env, void* data);
 static var_t* native_promise_reject_cb(vm_t* vm, var_t* env, void* data);
+var_t* native_PromiseResolve(vm_t* vm, var_t* env, void* data);
 
 /* ES Promise Resolve Thenable Job: hand this promise's resolve/reject
  * closures to the thenable so that when IT settles, we settle.
@@ -336,6 +337,46 @@ var_t* native_await(vm_t* vm, var_t* env, void* data) {
             vm->dbg_tag != NULL ? vm->dbg_tag : "-");
     }
     int guard = 0;
+    /* ES Await: the operand goes through PromiseResolve, so a THENABLE (an
+     * object with a callable `then` that is not a native promise - e.g. the
+     * facade core-js installs over Promise.prototype.then) is adopted into a
+     * real promise and awaited until it settles. Passing it through unchanged
+     * yielded the facade object itself: amap's map-init resumed with
+     * "ns=object keys= def=undefined" because the awaited .then() result was
+     * such a facade, never the namespace its reaction produces. */
+    if (is_thenable(vm, x)) {
+        /* native_PromiseResolve reads its operand from env's "value" member,
+         * but this helper's env carries it as "x". Park it under "value" for
+         * the call (var_add takes a ref; the delete below drops only that
+         * extra ref, x stays borrowed via its own node). Without this the
+         * resolve saw NULL and returned a FULFILLED empty promise, which the
+         * unwrap loop below turned straight into undefined. */
+        var_add(env, "value", x);
+        var_t* adopted = native_PromiseResolve(vm, env, NULL);
+        var_delete_own_member(env, "value");
+        /* native_PromiseResolve reads env's "value" (the thenable) and returns
+         * a fresh promise at baseline refs==0. Park it on env (var_add takes
+         * the only ref) so it survives the spin/park below; env teardown drops
+         * it AFTER func_call has taken the result, per the borrowed-return
+         * contract. x itself stays borrowed from env. */
+        if (adopted != NULL) {
+            node_t* an = var_add(env, "@@await_adopted", adopted);
+            if (an != NULL) { an->invisable = 1; an->be_unenumerable = 1; }
+            x = adopted;
+        }
+        if (getenv("MARIO_AWAITDBG") != NULL) {
+            promise_data* apd = (x != NULL) ? (promise_data*)x->value : NULL;
+            fprintf(stderr, "[awaitdbg] ADOPTED x=%p adopted=%p isprom=%d refs=%d state=%d value=%p vtype=%d\n",
+                (void*)x, (void*)adopted, is_promise(vm, x) ? 1 : 0,
+                (x != NULL) ? (int)x->refs : -1,
+                apd != NULL ? (int)apd->state : -1,
+                apd != NULL ? (void*)apd->value : NULL,
+                (apd != NULL && apd->value != NULL) ? (int)apd->value->type : -1);
+            fprintf(stderr, "[awaitdbg] ADOPT-BRANCH async_enabled=%d async_depth=%d on_await_pending=%d\n",
+                vm->async_enabled ? 1 : 0, (int)vm->async_depth,
+                vm->on_await_pending != NULL ? 1 : 0);
+        }
+    }
     while (is_promise(vm, x) && guard++ < 64) {
         promise_data* pd = (promise_data*)x->value;
         if (pd == NULL || pd->value == NULL && pd->state != PROMISE_STATE_PENDING) {
@@ -671,6 +712,16 @@ static var_t* native_promise_drain(vm_t* vm, var_t* env, void* data) {
         var_t* np = var_array_get_var(prs, i);
         promise_data* npd = (np != NULL) ? (promise_data*)np->value : NULL;
         var_t* result = NULL;
+        if (getenv("MARIO_BOUNDDBG") != NULL) {
+            var_t* bt = (cb != NULL) ? var_find_own_member_var(cb, "@@bind_target") : NULL;
+            func_t* cf = (cb != NULL) ? var_get_func(cb) : NULL;
+            fprintf(stderr, "[bounddbg] DRAIN promise=%p cb=%p type=%d isfunc=%d refs=%u status=%d isbound=%d data=%p native=%d\n",
+                (void*)promise, (void*)cb, cb != NULL ? (int)cb->type : -1,
+                (cb != NULL && cb->is_func) ? 1 : 0,
+                cb != NULL ? (unsigned)cb->refs : 0, cb != NULL ? (int)cb->status : -1,
+                bt != NULL ? 1 : 0, cf != NULL ? cf->data : NULL,
+                (cf != NULL && cf->native != NULL) ? 1 : 0);
+        }
         if (cb != NULL && cb->is_func) {
             var_t* args = var_new_array(vm);
             var_array_add(args, (value != NULL) ? value : var_new(vm));
@@ -987,6 +1038,16 @@ var_t* native_PromiseThen(vm_t* vm, var_t* env, void* data) {
         promise_add_reaction(vm, pd, onFulfilled, onRejected, newPromise);
         promise_schedule_drain(vm, promise);
     }
+
+    /* DIAG (temp, MARIO_AWAITDBG): a species proto whose chain misses the
+     * builtin Promise.prototype makes is_promise() false, so native_await
+     * passes the PENDING chained promise through as a plain object (the amap
+     * map-init "ns=object keys= def=undefined" signature). Reveal it here. */
+    if (getenv("MARIO_AWAITDBG") != NULL)
+        fprintf(stderr, "[awaitdbg] THEN src=%p state=%d np=%p proto=%p isprom=%d onF=%p isfunc=%d\n",
+            (void*)promise, (int)pd->state, (void*)newPromise, (void*)proto,
+            is_promise(vm, newPromise) ? 1 : 0,
+            (void*)onFulfilled, (onFulfilled != NULL && onFulfilled->is_func) ? 1 : 0);
 
     /* Drop the protection ref with a bare decrement (never var_unref) so
      * newPromise goes back to baseline refs for the return. */
@@ -1515,6 +1576,13 @@ void reg_native_Promise(vm_t* vm) {
     vm_reg_native(vm, cls, "then(onFulfilled, onRejected)", native_PromiseThen, NULL);
     vm_reg_native(vm, cls, "catch(onRejected)", native_PromiseCatch, NULL);
     vm_reg_native(vm, cls, "finally(onFinally)", native_PromiseFinally, NULL);
+    /* ES @@toStringTag: Object.prototype.toString.call(p) must report
+     * "[object Promise]". ES6Promise polyfills embedded in page bundles (baidu
+     * mapgl) gate their global-Promise replacement on exactly this probe
+     * ("[object Promise]" !== toString.call(Promise.resolve())); without the
+     * tag the polyfill swaps in its own Promise whose .then delivery broke
+     * every worker-side WebAssembly.instantiate callback. */
+    vm_reg_var(vm, cls, SYMKEY_TOSTRINGTAG, var_new_str(vm, "Promise"), true);
 
     /* Runtime helpers for the synchronous async/await support. These are
      * registered as global (free) functions so the compiler can emit

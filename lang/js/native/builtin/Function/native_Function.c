@@ -38,12 +38,24 @@ extern "C" {
  * concatenated with the arguments supplied at this call site. */
 static var_t* native_bound_call(vm_t* vm, var_t* env, void* data) {
 	var_t* bound = (var_t*)data;
-	if(bound == NULL)
+	if(bound == NULL) {
+		if(getenv("MARIO_BOUNDDBG") != NULL)
+			fprintf(stderr, "[bounddbg] NULL data self-pointer\n");
 		return var_new(vm);
+	}
 
 	var_t* target  = var_find_own_member_var(bound, BIND_TARGET);
 	var_t* thisArg = var_find_own_member_var(bound, BIND_THIS);
 	var_t* preArgs = var_find_own_member_var(bound, BIND_ARGS);
+	if(getenv("MARIO_BOUNDDBG") != NULL) {
+		func_t* tf = (target != NULL) ? var_get_func(target) : NULL;
+		fprintf(stderr, "[bounddbg] bound=%p refs=%u status=%d target=%p tfunc=%d this=%p pre=%p pn=%u cn=%u\n",
+			(void*)bound, (unsigned)bound->refs, (int)bound->status,
+			(void*)target, (tf != NULL && tf->native != NULL) ? 2 : (tf != NULL ? 1 : 0),
+			(void*)thisArg, (void*)preArgs,
+			(unsigned)((preArgs != NULL) ? var_array_size(preArgs) : 0),
+			(unsigned)get_func_args_num(env));
+	}
 
 	/* `new BoundFn(...)`: per spec a bound function's [[Construct]] ignores the
 	 * captured thisArg and constructs through the target. do_new creates the
@@ -270,6 +282,9 @@ var_t* native_Function_bind(vm_t* vm, var_t* env, void* data) {
 		nm->invisable = 1; nm->be_unenumerable = 1;
 	}
 
+	if(getenv("MARIO_BOUNDDBG") != NULL)
+		fprintf(stderr, "[bounddbg] MINT bound=%p target=%p pn=%u name=%s\n",
+			(void*)bound, (void*)target, (unsigned)var_array_size(preArgs), nbuf);
 	return bound;   // refs==0 baseline; func_call adopts it
 }
 
