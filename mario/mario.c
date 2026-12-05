@@ -19267,6 +19267,13 @@ bool vm_run(vm_t* vm) {
 	int32_t dbg_prev_top = vm->stack_top; PC dbg_prev_pc = vm->pc; /* TEMP */
 	if(!jit_handled)
 #endif
+#if !MARIO_JIT_SUPPORTED
+	/* Declared inside the MARIO_JIT_SUPPORTED block above, but the do{}
+	 * loop that uses them is outside it: a build without a JIT backend
+	 * (x86-64 Linux, non-aarch64 EwokOS) fails with 'undeclared'. */
+	bool uw_seen = false;
+	int32_t dbg_prev_top = vm->stack_top; PC dbg_prev_pc = vm->pc;
+#endif
 	do {
 		/* TEMP MARIO_RETDBG: catch a single instruction that bulk-pops the stack. */
 		if(getenv("MARIO_RETDBG")) {
